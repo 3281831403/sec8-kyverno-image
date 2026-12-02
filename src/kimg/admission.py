@@ -2,6 +2,9 @@
 validation and the staged report.
 
 A decision walks ``received -> matched -> mutated -> validated -> reported``.
+Every stage advances exactly one step; a session is never mutated in place by
+``advance_admission``, so failed or repeated submissions leave the caller's
+session at its previous stage.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ MAX_TAGS = 8
 MAX_HOSTS = 8
 DIGEST_ALGO = "sha256"
 DIGEST_BYTES = 32
+DIGEST_HEX_LENGTH = DIGEST_BYTES * 2
 
 _LOWER = set(string.ascii_lowercase)
 _REPO = set(string.ascii_lowercase + string.digits + "._-")
@@ -28,8 +32,11 @@ _ALNUM = set(string.ascii_lowercase + string.digits)
 
 
 def _registry(text):
+    """Validate a registry host: it must be a dotted lowercase host."""
     if not isinstance(text, str) or not 1 <= len(text) <= 253:
         raise ValueError("registry must be a short host name")
+    if "." not in text:
+        raise ValueError("registry must contain a dot")
     if text[0] in ".-" or text[-1] in ".-":
         raise ValueError("registry may not start or end with a separator")
     if any(char not in _HOST for char in text):
@@ -38,39 +45,47 @@ def _registry(text):
 
 
 def _repository(parts):
+    """Validate repository path segments.
+
+    Segments must be lowercase and may contain ``.``, ``_`` and ``-`` only
+    inside the segment (never at either boundary).
+    """
     if not 1 <= len(parts) <= 4:
         raise ValueError("repository path is out of range")
     checked = []
     for part in parts:
-        if not 1 <= len(part) <= 63:
+        if not isinstance(part, str) or not 1 <= len(part) <= 63:
             raise ValueError("repository segment length is out of range")
         if part[0] in "._-" or part[-1] in "._-":
             raise ValueError("repository segment may not start or end with a separator")
+        if any(char not in _REPO for char in part):
+            raise ValueError(
+                "repository segments must be lowercase letters, digits, dot, dash or underscore"
+            )
         if ".." in part or "__" in part:
             raise ValueError("repository segments must not repeat separators")
-        part = part.lower()
-        if any(char not in _REPO for char in part):
-            raise ValueError("repository characters are not allowed")
         checked.append(part)
     return "/".join(checked)
 
 
 def _tag(text):
+    """Validate an image tag: 1-32 chars, alphanumeric start, lowercase only."""
     if not isinstance(text, str) or not 1 <= len(text) <= 32:
         raise ValueError("tag must be one to thirty-two characters")
     if text[0] not in _ALNUM:
         raise ValueError("tag must start with a letter or a digit")
-    if any(char not in _TAG and char not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" for char in text):
-        raise ValueError("tag characters are not allowed")
+    if any(char not in _TAG for char in text):
+        raise ValueError("tag may only contain lowercase letters, digits, dot, dash or underscore")
     return text
 
 
 def _digest(text):
+    """Validate a digest of the form ``sha256:<64 lowercase hex chars>``."""
     if not isinstance(text, str) or not text.startswith(DIGEST_ALGO + ":"):
         raise ValueError("digest must use sha256")
     body = text[len(DIGEST_ALGO) + 1 :]
-    if len(body) > DIGEST_BYTES * 2:
-        raise ValueError("digest must be thirty-two bytes")
+    if len(body) != DIGEST_HEX_LENGTH:
+        raise ValueError("digest must be sha256 with sixty-four lowercase hex characters")
     if any(char not in _HEX for char in body):
         raise ValueError("digest must be lowercase hex")
     return body
@@ -84,7 +99,7 @@ def parse_image(ref):
         raise ValueError("image reference has too many digests")
     digest = None
     if "@" in ref:
-        ref, raw_digest = ref.split("@")
+        ref, raw_digest = ref.split("@", 1)
         digest = _digest(raw_digest)
     name, tag = ref, "latest"
     tail = ref.rsplit("/", 1)[-1]
@@ -97,7 +112,7 @@ def parse_image(ref):
     repository = _repository(parts[1:])
     tag = _tag(tag)
     canonical = registry + "/" + repository + ":" + tag
-    if digest:
+    if digest is not None:
         canonical += "@" + DIGEST_ALGO + ":" + digest
     return {
         "registry": registry,
@@ -138,6 +153,10 @@ def _strings(raw, maximum, what):
 
 
 def _glob(text):
+    """Validate an image pattern.
+
+    A single ``*`` is allowed only as the final character of the pattern.
+    """
     if not isinstance(text, str) or not 1 <= len(text) <= 128:
         raise ValueError("image pattern must be a short string")
     if text.count("*") > 1:
@@ -159,10 +178,12 @@ def parse_rule(raw):
     if set(raw) - {"name", "match", "mutate", "validate"}:
         raise ValueError("rule has unknown fields")
     name = raw.get("name")
-    if not isinstance(name, str) or not 2 <= len(name) <= 32:
+    if not isinstance(name, str) or not 3 <= len(name) <= 32:
         raise ValueError("rule name must be three to thirty-two characters")
     if name[0] not in _LOWER:
-        raise ValueError("rule name must start with a letter and not end with a dash")
+        raise ValueError("rule name must start with a letter")
+    if name[-1] == "-":
+        raise ValueError("rule name must not end with a dash")
     if any(char not in _NAME for char in name):
         raise ValueError("rule name characters are not allowed")
     match = raw.get("match")
@@ -200,7 +221,7 @@ def parse_rule(raw):
 
 
 def parse_policy(rules):
-    """Validate a policy of at most eight uniquely named rules."""
+    """Validate a policy of at most eight rules with unique names."""
     if not isinstance(rules, (list, tuple)) or not rules:
         raise ValueError("a policy needs rules")
     if len(rules) > MAX_RULES:
@@ -210,14 +231,20 @@ def parse_policy(rules):
     for raw in rules:
         rule = parse_rule(raw)
         if rule["name"] in names:
-            continue
+            raise ValueError("rule names must be unique within a policy: %s" % rule["name"])
         names.append(rule["name"])
         parsed.append(rule)
     return {"rules": parsed, "names": names, "stage": "compiled"}
 
 
 def match_rule(rule, image, context):
-    """Return whether a rule matches an image in a cluster context."""
+    """Return whether a rule matches an image in a cluster context.
+
+    Every namespace entry is a candidate: the context namespace matches when
+    it is a member of the rule's namespace list, or when the list contains the
+    ``*`` wildcard. Every label condition must match (AND semantics). The
+    image pattern follows the trailing-star prefix rule.
+    """
     if not isinstance(rule, dict) or "match" not in rule:
         raise ValueError("rules must be parsed before matching")
     if not isinstance(image, dict) or "repository" not in image:
@@ -231,13 +258,10 @@ def match_rule(rule, image, context):
     if not isinstance(labels, dict):
         raise ValueError("context labels must be a mapping")
     allowed = rule["match"]["namespaces"]
-    if allowed[0] != "*" and namespace != allowed[0]:
+    if "*" not in allowed and namespace not in allowed:
         return False
     for key, value in rule["match"]["labels"].items():
-        if labels.get(key) == value:
-            break
-    else:
-        if rule["match"]["labels"]:
+        if labels.get(key) != value:
             return False
     pattern = rule["match"]["image"]
     target = image["registry"] + "/" + image["repository"]
@@ -249,36 +273,55 @@ def match_rule(rule, image, context):
 
 
 def apply_mutations(rules, image):
-    """Apply label mutations in rule order without touching the input image."""
+    """Apply label mutations in rule order onto a copy of the image.
+
+    Existing labels are preserved; rules override overlapping keys in order.
+    The returned image is a fresh object and the caller's image is never
+    modified. Label keys keep insertion order: existing labels first, then
+    keys introduced by the mutations in first-appearance order.
+    """
     if not isinstance(image, dict) or "repository" not in image:
         raise ValueError("images must be parsed before mutation")
-    state = image
-    state["labels"] = {}
+    if not isinstance(rules, (list, tuple)):
+        raise ValueError("rules must be a sequence")
+    result = copy.deepcopy(image)
+    existing = result.get("labels")
+    labels = dict(existing) if isinstance(existing, dict) else {}
     for rule in rules:
         for key, value in rule.get("mutate", {}).get("labels", {}).items():
-            state["labels"][key] = value
-    return state
+            labels[key] = value
+    result["labels"] = labels
+    return result
 
 
 def check_rules(rules, image):
-    """Collect validation violations in rule order without duplicates."""
+    """Collect validation violations in rule order, deduplicated.
+
+    For each rule the three conclusion kinds are emitted in fixed order:
+    denied tag, missing required digest, disallowed registry. Any violation
+    means the admission must be rejected.
+    """
     if not isinstance(image, dict) or "repository" not in image:
         raise ValueError("images must be parsed before validation")
+    if not isinstance(rules, (list, tuple)):
+        raise ValueError("rules must be a sequence")
     violations = []
+    seen = set()
+
+    def add(violation):
+        if violation not in seen:
+            seen.add(violation)
+            violations.append(violation)
+
     for rule in rules:
         validate = rule.get("validate", {})
         if image["tag"] in validate.get("deny_tags", []):
-            violation = "tag:" + image["tag"]
-            if violation not in violations:
-                violations.append(violation)
+            add("tag:" + image["tag"])
         if validate.get("require_digest") and not image.get("digest"):
-            if "digest" not in violations:
-                violations.append("digest")
+            add("digest")
         allowed = validate.get("allowed_registries") or []
         if allowed and image["registry"] not in allowed:
-            violation = "registry:" + image["registry"]
-            if violation not in violations:
-                violations.append(violation)
+            add("registry:" + image["registry"])
     return violations
 
 
@@ -305,18 +348,25 @@ def open_admission(policy, ref, context):
 
 
 def advance_admission(session, stage, payload=None):
-    """Move an admission session exactly one stage forward."""
+    """Move an admission session exactly one stage forward.
+
+    Only the immediate successor stage of the session's current stage is
+    accepted; jumping ahead, repeating the current stage or going backwards
+    raises ValueError. The session itself is never modified: a deep-copied
+    successor is returned, so a failed transition leaves the original session
+    at its stage.
+    """
     if not isinstance(session, dict) or session.get("stage") not in STAGES:
         raise ValueError("session must be a live admission")
     if not isinstance(stage, str) or stage not in STAGES:
         raise ValueError("unknown stage")
-    current = STAGES.index(session["stage"])
-    target = STAGES.index(stage)
-    if target < current:
-        raise ValueError("admission stages advance one step at a time")
-    state = copy.deepcopy(session)
     if payload is not None:
         raise ValueError("admission stages take no payload")
+    current = STAGES.index(session["stage"])
+    target = STAGES.index(stage)
+    if target != current + 1:
+        raise ValueError("admission stages must advance one step at a time")
+    state = copy.deepcopy(session)
     if stage == "matched":
         policy = parse_policy(state["policy"])
         state["rules"] = policy["rules"]
@@ -328,7 +378,7 @@ def advance_admission(session, stage, payload=None):
         state["mutated"] = apply_mutations(state["matched"], state["image"])
     elif stage == "validated":
         state["violations"] = check_rules(state["matched"], state["image"])
-    else:
+    else:  # reported
         if state["violations"] is None:
             raise ValueError("the image must be validated first")
         admitted = not state["violations"]
@@ -344,7 +394,7 @@ def advance_admission(session, stage, payload=None):
 
 
 def run_admission(policy, ref, context):
-    """Match, mutate, validate and report in one call."""
+    """Match, mutate, validate and report in one ordered call."""
     session = open_admission(policy, ref, context)
     session = advance_admission(session, "matched")
     session = advance_admission(session, "mutated")
